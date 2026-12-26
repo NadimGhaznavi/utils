@@ -66,7 +66,7 @@ def generate(used, codex):
         if attempt:
             blocked = sorted(s for s in used if s[0].upper() in needed)
             prompt += "\nAvoid these taken names, ignoring case: " + ", ".join(blocked)
-        reply = codex.ask(prompt, schema=SCHEMA)
+        reply = codex.ask(prompt, schema=SCHEMA).response
         if not isinstance(reply, dict) or set(reply) != {"names"}:
             raise ValueError("expected a names object from Codex")
         names = reply["names"]
