@@ -5,6 +5,20 @@ The path bypasses the existing `nextrel` shell alias. Each invocation consumes
 one name. For example, `name=$(/opt/dev/utils/nextrel/nextrel.py)` captures it.
 Only the name goes to stdout. Check the exit status before using the result.
 
+### Show metrics during a refill
+
+```bash
+name=$(/opt/dev/utils/nextrel/nextrel.py --metrics)
+```
+
+This captures just the name. Each Codex attempt prints one formatted JSON
+object to stderr, including any replacement request or failed attempt.
+The flag makes no extra requests. A local queue read prints no metrics.
+To save the diagnostic stream, use
+`/opt/dev/utils/nextrel/nextrel.py --metrics 2>nextrel.stderr` instead.
+Each invocation consumes a name on success. Regular error messages share
+stderr, so the stream can contain several objects and plain text.
+
 ## Queue and recovery
 
 Keep `release-codenames.txt` beside the command, one used name per line.

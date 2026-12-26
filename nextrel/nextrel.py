@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Issue the next release codename from the user's Markdown queue."""
+from contextlib import suppress
+from dataclasses import asdict
 import fcntl
+import json
 import os
 from pathlib import Path
 import random
@@ -52,7 +55,13 @@ def render(header, names):
     return header + "".join(f"| {name[0].upper()} | {name} |\n" for name in names)
 
 
-def generate(used, codex):
+def print_metrics(metrics):
+    # A closed stderr must not discard a completed request.
+    with suppress(OSError, ValueError):
+        print(json.dumps(asdict(metrics), indent=2), file=sys.stderr)
+
+
+def generate(used, codex, show_metrics=False):
     theme = random.choice(THEMES)
     batch = {}
     needed = LETTERS
@@ -66,7 +75,15 @@ def generate(used, codex):
         if attempt:
             blocked = sorted(s for s in used if s[0].upper() in needed)
             prompt += "\nAvoid these taken names, ignoring case: " + ", ".join(blocked)
-        reply = codex.ask(prompt, schema=SCHEMA).response
+        try:
+            result = codex.ask(prompt, schema=SCHEMA)
+        except CodexError as exc:
+            if show_metrics:
+                print_metrics(exc.metrics)
+            raise
+        if show_metrics:
+            print_metrics(result.metrics)
+        reply = result.response
         if not isinstance(reply, dict) or set(reply) != {"names"}:
             raise ValueError("expected a names object from Codex")
         names = reply["names"]
@@ -101,7 +118,7 @@ def save(path, text):
             staged.unlink(missing_ok=True)
 
 
-def issue(queue, history, codex):
+def issue(queue, history, codex, show_metrics=False):
     # Lock a stable inode across file replacements and the entire Z rollover.
     lock = os.open(history.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -117,7 +134,7 @@ def issue(queue, history, codex):
         if any(s.casefold() in used for s in names):
             raise ValueError("queue overlaps history. Check the last history entry before editing.")
         if not names:
-            names = generate(used, codex)
+            names = generate(used, codex, show_metrics)
             save(queue, render(header, names))
 
         name = names[0]
@@ -135,7 +152,8 @@ def issue(queue, history, codex):
             raise OSError(f"{name} recorded but stdout failed: {exc}") from exc
         if len(names) == 1:
             try:
-                save(queue, render(header, generate(used | {name.casefold()}, codex)))
+                batch = generate(used | {name.casefold()}, codex, show_metrics)
+                save(queue, render(header, batch))
             except (CodexError, OSError, ValueError) as exc:
                 print(f"nextrel: Z issued. Refill failed: {exc}. Run again to retry.", file=sys.stderr)
     finally:
@@ -143,11 +161,12 @@ def issue(queue, history, codex):
 
 
 def main():
-    if len(sys.argv) != 1:
-        print("Usage: nextrel.py", file=sys.stderr)
+    args = sys.argv[1:]
+    if args not in ([], ["--metrics"]):
+        print("Usage: nextrel.py [--metrics]", file=sys.stderr)
         return 2
     try:
-        issue(Path.home() / "rels.md", HISTORY, Codex())
+        issue(Path.home() / "rels.md", HISTORY, Codex(), show_metrics="--metrics" in args)
     except (CodexError, OSError, ValueError) as exc:
         print(f"nextrel: {exc}", file=sys.stderr)
         return 1

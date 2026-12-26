@@ -1,6 +1,7 @@
 """Run with python3 -B -m unittest -v in this directory. Never calls real Codex."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stdout
+from dataclasses import fields
 from datetime import datetime, timedelta
 from io import StringIO
 import json
@@ -14,7 +15,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import nextrel
-from codex_call import Codex, CodexError
+from codex_call import Codex, CodexError, CodexMetrics
 
 
 BATCH = [c + "leaf" for c in string.ascii_uppercase]
@@ -35,6 +36,8 @@ with (home / "calls").open("a") as calls:
     calls.write("exec\n")
 print((home / "events").read_text(), flush=True)
 answer = (home / "answer").read_text()
+if (home / "replacement").exists() and (home / "calls").read_text().count("exec") == 2:
+    answer = (home / "replacement").read_text()
 if answer == "wait":
     time.sleep(4)
 if answer == "fail":
@@ -80,9 +83,66 @@ class Tests(unittest.TestCase):
                         CODEX_API_KEY="dummy", OPENAI_API_KEY="dummy",
                         OPENAI_BASE_URL="dummy", CODEX_HOME="dummy", AZURE_OPENAI_API_KEY="dummy")
 
-    def command(self):
-        return subprocess.run([str(self.home / "nextrel.py")], cwd=self.home, env=self.env,
+    def command(self, *args):
+        return subprocess.run([str(self.home / "nextrel.py"), *args], cwd=self.home, env=self.env,
                               text=True, capture_output=True, timeout=10)
+
+    def test_metrics_local_read_and_bad_arguments(self):
+        original = HEADER + "| Y | Yew |\n| Z | Zebra |\n"
+        self.queue.write_text(original)
+        for args in [("--unknown",), ("--metrics", "extra"), ("--metrics", "--metrics")]:
+            run = self.command(*args)
+            self.assertEqual((run.returncode, run.stdout), (2, ""))
+            self.assertIn("Usage:", run.stderr)
+            self.assertEqual(self.queue.read_text(), original)
+            self.assertEqual(self.history.read_text(), "Alder\n")
+        run = self.command("--metrics")
+        self.assertEqual((run.returncode, run.stdout, run.stderr), (0, "Yew\n", ""))
+        self.assertFalse(self.call.exists())
+
+    def read_metrics(self, stream):
+        record, end = json.JSONDecoder().raw_decode(stream)
+        self.assertEqual(stream[:end], json.dumps(record, indent=2))
+        self.assertEqual(set(record), {f.name for f in fields(CodexMetrics)})
+        self.assertEqual(record["total_tokens"], 120)
+        for private in ("private", "dummy", "Choose distinctive", "Aleaf", "Zleaf"):
+            self.assertNotIn(private, stream)
+        return record, stream[end:].lstrip()
+
+    def test_metrics_on_empty_refill(self):
+        run = self.command("--metrics")
+        self.assertEqual((run.returncode, run.stdout), (0, "Aleaf\n"))
+        record, rest = self.read_metrics(run.stderr)
+        self.assertTrue(record["success"])
+        self.assertEqual(rest, "")
+        self.assertEqual((self.home / "calls").read_text(), "exec\n")
+
+    def test_metrics_on_z_and_replacement(self):
+        self.queue.write_text(HEADER + "| Z | Zleaf |\n")
+        (self.home / "replacement").write_text(json.dumps({"names": ["Zebra"]}))
+        run = self.command("--metrics")
+        self.assertEqual((run.returncode, run.stdout), (0, "Zleaf\n"))
+        first, rest = self.read_metrics(run.stderr)
+        second, rest = self.read_metrics(rest)
+        self.assertTrue(first["success"] and second["success"])
+        self.assertNotEqual(first["response_chars"], second["response_chars"])
+        self.assertEqual(rest, "")
+        self.assertEqual((self.home / "calls").read_text(), "exec\nexec\n")
+        self.assertTrue(self.queue.read_text().endswith("| Z | Zebra |\n"))
+
+    def test_metrics_on_failure_before_and_after_issue(self):
+        self.answer.write_text("fail")
+        self.queue.write_text(HEADER + "| Z | Zebra |\n")
+        after = self.command("--metrics")
+        self.assertEqual((after.returncode, after.stdout), (0, "Zebra\n"))
+        before = self.command("--metrics")
+        self.assertEqual((before.returncode, before.stdout), (1, ""))
+        for run, diagnostic in [(after, "Z issued. Refill failed"), (before, "nextrel: codex exec")]:
+            record, rest = self.read_metrics(run.stderr)
+            self.assertFalse(record["success"])
+            self.assertEqual((record["error_type"], record["exit_code"]), ("exit", 7))
+            self.assertIn(diagnostic, rest)
+        self.assertEqual(self.history.read_text(), "Alder\nZebra\n")
 
     def test_concurrent_issuance_without_codex(self):
         self.queue.write_text(HEADER + "| X | Xenon |\n| Y | Yew |\n| Z | Zelkova |\n")
